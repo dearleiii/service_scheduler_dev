@@ -29,6 +29,8 @@ function onOpen() {
             .addSeparator()
             .addItem("Send Blackout Notification Emails", "sendBlackoutNotificationEmails")
             .addItem("Send Upcoming Sunday Emails", "sendUpcomingSundayAssignmentsEmail")
+            .addSeparator()
+            .addItem("Audit Lead Access", "auditRoleLeadAccessReport")
             .addToUi();
     } else {
         // Non-editors see an *empty* (or minimal) menu

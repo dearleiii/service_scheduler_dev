@@ -223,6 +223,43 @@ function getAdminEmails() {
 }
 
 /**
+ * Builds a map of role name -> array of lead emails (lowercased),
+ * read from the Config sheet (col F = Role, col G = Lead Email).
+ * A single Lead Email cell may list several addresses separated by ";" or ",".
+ *
+ * Used to authorize who may edit each role's column on the Roles sheet:
+ * only a role's lead(s) — or an admin (see getAdminEmails) — may change it.
+ *
+ * @return {Object<string,string[]>}
+ *   e.g. { "Leo Teacher": ["lu.chen@svca.cc", "manchun.zheng@svca.cc"], ... }
+ */
+function getRoleLeadsMap() {
+    var ss = SpreadsheetApp.getActiveSpreadsheet();
+    var configSheet = ss.getSheetByName("Config");
+    if (!configSheet) return {};
+
+    var lastRow = configSheet.getLastRow();
+    if (lastRow < 2) return {};
+
+    // Read columns F (Role) and G (Lead Email) starting from row 2.
+    var data = configSheet.getRange(2, 6, lastRow - 1, 2).getValues(); // F=6, G=7
+    var map = {};
+
+    for (var i = 0; i < data.length; i++) {
+        var role = (data[i][0] || "").toString().trim();
+        var rawEmails = (data[i][1] || "").toString();
+        if (!role) continue;
+
+        map[role] = rawEmails
+            .split(/[;,]/)
+            .map(function (a) { return a.trim().toLowerCase(); })
+            .filter(function (a) { return a.length > 0; });
+    }
+
+    return map;
+}
+
+/**
  * Returns the first scheduled Sunday strictly after today (excluding today) from the Schedule sheet.
  * If nothing is found, returns null.
  */
@@ -291,6 +328,271 @@ function getCouplesMap() {
     });
 
     return map;
+}
+
+/**
+ * Builds an audit report of role-lead access control.
+ *
+ * Output sheet: "Lead Access Audit"
+ *
+ * Section 1 (role-centric):
+ *   - Roles sheet column index/header
+ *   - Config row used by authorization
+ *   - Raw/parsed lead emails from Config col G
+ *   - Match status and notes (missing/duplicate/invalid email)
+ *
+ * Section 2 (lead-centric):
+ *   - Lead email
+ *   - Roles columns and role names this lead can edit
+ *
+ * This reflects exactly how authorization is applied in handleRolesEdit:
+ * for duplicate role names in Config, the last matching row wins.
+ */
+function auditRoleLeadAccessReport() {
+    var ss = SpreadsheetApp.getActiveSpreadsheet();
+    var rolesSheet = ss.getSheetByName("Roles");
+    var scheduleSheet = ss.getSheetByName("Schedule");
+    var configSheet = ss.getSheetByName("Config");
+
+    if (!rolesSheet || !configSheet) {
+        throw new Error('Missing "Roles" or "Config" sheet.');
+    }
+
+    // Read active role columns from Roles row 1, same boundary logic as handleRolesEdit.
+    var roleHeaderValues = rolesSheet.getRange(1, 1, 1, rolesSheet.getMaxColumns()).getValues()[0];
+    var lastDataCol = 1;
+    for (var hc = 0; hc < roleHeaderValues.length; hc++) {
+        if (roleHeaderValues[hc] !== "") {
+            lastDataCol = hc + 1;
+        }
+    }
+
+    var roleColumns = []; // [{col:2, role:"Leo Teacher"}, ...]
+    for (var rc = 2; rc < lastDataCol; rc++) {
+        var roleName = (roleHeaderValues[rc - 1] || "").toString().trim();
+        if (roleName) {
+            roleColumns.push({ col: rc, role: roleName });
+        }
+    }
+
+    // Read active role columns from Schedule row 1 (editable role columns start at col 2).
+    var scheduleRoleColumns = [];
+    if (scheduleSheet) {
+        var scheduleHeaders = scheduleSheet.getRange(1, 1, 1, scheduleSheet.getLastColumn()).getValues()[0];
+        for (var sc = 2; sc <= scheduleHeaders.length; sc++) {
+            var scheduleRole = (scheduleHeaders[sc - 1] || "").toString().trim();
+            if (scheduleRole) {
+                scheduleRoleColumns.push({ col: sc, role: scheduleRole });
+            }
+        }
+    }
+
+    // Read Config role/lead rows (F/G) and keep all rows to detect duplicates.
+    var configLastRow = configSheet.getLastRow();
+    var cfgData = configLastRow >= 2
+        ? configSheet.getRange(2, 6, configLastRow - 1, 2).getValues()
+        : [];
+
+    var configByRole = {}; // role -> [{row, raw, parsed[]}]
+    for (var i = 0; i < cfgData.length; i++) {
+        var cfgRole = (cfgData[i][0] || "").toString().trim();
+        var rawLead = (cfgData[i][1] || "").toString().trim();
+        if (!cfgRole) continue;
+
+        if (!configByRole[cfgRole]) {
+            configByRole[cfgRole] = [];
+        }
+
+        configByRole[cfgRole].push({
+            row: i + 2,
+            raw: rawLead,
+            parsed: parseEmailList_(rawLead)
+        });
+    }
+
+    // Build role-centric rows and lead-centric access map for both sheets.
+    var rolesAuditRows = [];
+    var scheduleAuditRows = [];
+    var leadToAccess = {}; // lead -> [{sheet, col, role}]
+
+    function buildRoleRows_(sheetName, columns, outputRows) {
+        var activeRoleLookup = {};
+        columns.forEach(function (it) { activeRoleLookup[it.role] = true; });
+
+        for (var r = 0; r < columns.length; r++) {
+            var roleItem = columns[r];
+            var entries = configByRole[roleItem.role] || [];
+            var noteParts = [];
+
+            var usedEntry = null;
+            if (entries.length > 0) {
+                // Mirrors getRoleLeadsMap() overwrite behavior: last row wins.
+                usedEntry = entries[entries.length - 1];
+            }
+
+            if (entries.length === 0) {
+                noteParts.push("No Config role match");
+            }
+            if (entries.length > 1) {
+                noteParts.push("Duplicate Config role rows (last row wins)");
+            }
+
+            var parsed = usedEntry ? usedEntry.parsed : [];
+            var invalidEmails = parsed.filter(function (em) { return !isLikelyEmail_(em); });
+            if (invalidEmails.length > 0) {
+                noteParts.push("Invalid email(s): " + invalidEmails.join(", "));
+            }
+
+            for (var p = 0; p < parsed.length; p++) {
+                var lead = parsed[p];
+                if (!leadToAccess[lead]) {
+                    leadToAccess[lead] = [];
+                }
+                leadToAccess[lead].push({ sheet: sheetName, col: roleItem.col, role: roleItem.role });
+            }
+
+            outputRows.push([
+                roleItem.col,
+                roleItem.role,
+                usedEntry ? usedEntry.row : "",
+                usedEntry ? usedEntry.raw : "",
+                parsed.join(", "),
+                entries.length > 0 ? "MATCHED" : "MISSING",
+                noteParts.join("; ")
+            ]);
+        }
+
+        Object.keys(configByRole).forEach(function (cfgRoleName) {
+            if (activeRoleLookup[cfgRoleName]) return;
+            var cfgEntries = configByRole[cfgRoleName];
+            var lastEntry = cfgEntries[cfgEntries.length - 1];
+            outputRows.push([
+                "",
+                cfgRoleName,
+                lastEntry.row,
+                lastEntry.raw,
+                lastEntry.parsed.join(", "),
+                "CONFIG_ONLY",
+                "Config role not found in active " + sheetName + " columns"
+            ]);
+        });
+    }
+
+    buildRoleRows_("Roles", roleColumns, rolesAuditRows);
+    buildRoleRows_("Schedule", scheduleRoleColumns, scheduleAuditRows);
+
+    // Build lead-centric rows split by sheet.
+    var leadAuditRows = [];
+    Object.keys(leadToAccess).sort().forEach(function (leadEmail) {
+        var accesses = leadToAccess[leadEmail].slice();
+        var rolesAccess = accesses
+            .filter(function (a) { return a.sheet === "Roles"; })
+            .sort(function (a, b) { return a.col - b.col; });
+        var scheduleAccess = accesses
+            .filter(function (a) { return a.sheet === "Schedule"; })
+            .sort(function (a, b) { return a.col - b.col; });
+
+        var rolesCols = rolesAccess.map(function (a) { return a.col; }).join(", ");
+        var rolesNames = rolesAccess.map(function (a) { return a.role; }).join(" | ");
+        var scheduleCols = scheduleAccess.map(function (a) { return a.col; }).join(", ");
+        var scheduleNames = scheduleAccess.map(function (a) { return a.role; }).join(" | ");
+
+        leadAuditRows.push([
+            leadEmail,
+            rolesCols,
+            rolesNames,
+            scheduleCols,
+            scheduleNames
+        ]);
+    });
+
+    // Write report sheet.
+    var reportName = "Lead Access Audit";
+    var report = ss.getSheetByName(reportName);
+    if (!report) {
+        report = ss.insertSheet(reportName);
+    } else {
+        report.clearContents();
+        report.clearFormats();
+    }
+
+    var sectionHeader = [[
+        "Col #",
+        "Role Name",
+        "Config Row Used",
+        "Config G Raw",
+        "Parsed Lead Emails",
+        "Match Status",
+        "Notes"
+    ]];
+
+    report.getRange(1, 1, 1, 1).setValue("Roles Sheet Access");
+    report.getRange(2, 1, 1, sectionHeader[0].length).setValues(sectionHeader);
+    if (rolesAuditRows.length > 0) {
+        report.getRange(3, 1, rolesAuditRows.length, sectionHeader[0].length).setValues(rolesAuditRows);
+    }
+
+    var scheduleStartRow = Math.max(6, rolesAuditRows.length + 5);
+    report.getRange(scheduleStartRow, 1, 1, 1).setValue("Schedule Sheet Access");
+    report.getRange(scheduleStartRow + 1, 1, 1, sectionHeader[0].length).setValues(sectionHeader);
+    if (scheduleAuditRows.length > 0) {
+        report.getRange(scheduleStartRow + 2, 1, scheduleAuditRows.length, sectionHeader[0].length).setValues(scheduleAuditRows);
+    }
+
+    var leadStartRow = Math.max(scheduleStartRow + 4, scheduleStartRow + scheduleAuditRows.length + 4);
+    report.getRange(leadStartRow, 1, 1, 1).setValue("Lead-Centric Access View");
+
+    var leadHeader = [[
+        "Lead Email",
+        "Roles Col #",
+        "Roles",
+        "Schedule Col #",
+        "Schedule Roles"
+    ]];
+    report.getRange(leadStartRow + 1, 1, 1, leadHeader[0].length).setValues(leadHeader);
+    if (leadAuditRows.length > 0) {
+        report.getRange(leadStartRow + 2, 1, leadAuditRows.length, leadHeader[0].length).setValues(leadAuditRows);
+    }
+
+    // Basic formatting for readability.
+    report.setFrozenRows(2);
+    report.getRange(1, 1, 1, 1).setFontWeight("bold");
+    report.getRange(2, 1, 1, sectionHeader[0].length).setFontWeight("bold");
+    report.getRange(scheduleStartRow, 1, 1, 1).setFontWeight("bold");
+    report.getRange(scheduleStartRow + 1, 1, 1, sectionHeader[0].length).setFontWeight("bold");
+    report.getRange(leadStartRow, 1, 1, 1).setFontWeight("bold");
+    report.getRange(leadStartRow + 1, 1, 1, leadHeader[0].length).setFontWeight("bold");
+    report.autoResizeColumns(1, 7);
+
+    logAction("Generated lead access audit report in sheet: " + reportName);
+}
+
+/**
+ * Parses lead-email text that may be separated by comma or semicolon.
+ * Returns unique, lowercased addresses in input order.
+ */
+function parseEmailList_(raw) {
+    if (!raw) return [];
+    var seen = {};
+    var list = [];
+
+    raw.toString()
+        .split(/[;,]/)
+        .map(function (a) { return a.trim().toLowerCase(); })
+        .forEach(function (a) {
+            if (!a || seen[a]) return;
+            seen[a] = true;
+            list.push(a);
+        });
+
+    return list;
+}
+
+/**
+ * Lightweight email format check for audit notes.
+ */
+function isLikelyEmail_(value) {
+    return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value);
 }
 
 /**
