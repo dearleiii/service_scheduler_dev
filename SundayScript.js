@@ -493,11 +493,17 @@ function autoPopulateSchedule() {
 }
 
 /**
- * An installable onEdit trigger for logging changes in the Schedule sheet.
- * When a manual edit occurs, logs a message like:
+ * Installable onEdit trigger for the Schedule sheet.
+ *
+ * AUTHORIZATION:
+ *   Only the lead(s) for a role (Config col F/G via getRoleLeadsMap())
+ *   or an admin (Config!C2 via getAdminEmails()) may edit that role's column.
+ *   Unauthorized edits are reverted (best effort) and logged.
+ *
+ * When authorized, logs a message like:
  * "Position [role] is changed from [oldValue] to [newValue] for the date [formattedDate]".
  *
- * Only manual changes trigger this event. Programmatic changes (like autoPopulateSchedule) are ignored.
+ * Only manual changes trigger this event. Programmatic changes are ignored.
  */
 function handleScheduleEdit(e) {
   // Ensure the event object is present.
@@ -510,6 +516,44 @@ function handleScheduleEdit(e) {
 
   // Ignore edits in the header row or the first column (date column).
   if (e.range.getRow() < 2 || e.range.getColumn() < 2) return;
+
+  // ---------- AUTHORIZATION: only the role's lead(s) or an admin may edit ----------
+  var editorEmail = (Session.getActiveUser().getEmail() || "").toLowerCase();
+  var adminEmails = getAdminEmails();   // already lowercased
+  var roleLeads = getRoleLeadsMap();    // { role: [lead emails...] }
+  var isAdmin = !!editorEmail && adminEmails.indexOf(editorEmail) !== -1;
+
+  var editStartCol = e.range.getColumn();
+  var editEndCol = e.range.getLastColumn();
+  var unauthorizedRole = null;
+
+  for (var ec = editStartCol; ec <= editEndCol; ec++) {
+    if (ec < 2) continue; // skip date column
+    var colRole = sheet.getRange(1, ec).getDisplayValue().trim();
+    if (!colRole) continue;
+    var leads = roleLeads[colRole] || [];
+    var isLead = !!editorEmail && leads.indexOf(editorEmail) !== -1;
+    if (!isAdmin && !isLead) {
+      unauthorizedRole = colRole;
+      break;
+    }
+  }
+
+  if (unauthorizedRole) {
+    // Best-effort revert. oldValue is only available for single-cell edits.
+    var singleCell = (editStartCol === editEndCol) && (e.range.getNumRows() === 1);
+    if (singleCell && e.oldValue !== undefined) {
+      e.range.setValue(e.oldValue);
+    } else {
+      e.range.clearContent();
+    }
+
+    logAction("Blocked unauthorized edit of **" + unauthorizedRole +
+      "** on Schedule by " + (editorEmail || "unknown user") +
+      " (only this role's lead or an admin may change it).");
+    return;
+  }
+  // ---------- END AUTHORIZATION ----------
 
   // Get the role name from the header (row 1) at the edited column.
   var role = sheet.getRange(1, e.range.getColumn()).getValue();
