@@ -223,6 +223,43 @@ function getAdminEmails() {
 }
 
 /**
+ * Builds a map of role name -> array of lead emails (lowercased),
+ * read from the Config sheet (col F = Role, col G = Lead Email).
+ * A single Lead Email cell may list several addresses separated by ";" or ",".
+ *
+ * Used to authorize who may edit each role's column on the Roles sheet:
+ * only a role's lead(s) — or an admin (see getAdminEmails) — may change it.
+ *
+ * @return {Object<string,string[]>}
+ *   e.g. { "Leo Teacher": ["lu.chen@svca.cc", "manchun.zheng@svca.cc"], ... }
+ */
+function getRoleLeadsMap() {
+    var ss = SpreadsheetApp.getActiveSpreadsheet();
+    var configSheet = ss.getSheetByName("Config");
+    if (!configSheet) return {};
+
+    var lastRow = configSheet.getLastRow();
+    if (lastRow < 2) return {};
+
+    // Read columns F (Role) and G (Lead Email) starting from row 2.
+    var data = configSheet.getRange(2, 6, lastRow - 1, 2).getValues(); // F=6, G=7
+    var map = {};
+
+    for (var i = 0; i < data.length; i++) {
+        var role = (data[i][0] || "").toString().trim();
+        var rawEmails = (data[i][1] || "").toString();
+        if (!role) continue;
+
+        map[role] = rawEmails
+            .split(/[;,]/)
+            .map(function (a) { return a.trim().toLowerCase(); })
+            .filter(function (a) { return a.length > 0; });
+    }
+
+    return map;
+}
+
+/**
  * Returns the first scheduled Sunday strictly after today (excluding today) from the Schedule sheet.
  * If nothing is found, returns null.
  */

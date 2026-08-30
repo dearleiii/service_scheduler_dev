@@ -955,7 +955,14 @@ function highlightOnePerson() {
 
 /**
  * Installable onEdit trigger for the Roles sheet.
- * When a role checkbox is changed:
+ *
+ * AUTHORIZATION (NEW):
+ *   Only the lead(s) for a role — read from the Config sheet (col F = Role,
+ *   col G = Lead Email, via getRoleLeadsMap()) — or an admin (Config!C2, via
+ *   getAdminEmails()) may edit that role's column on the Roles sheet.
+ *   Unauthorized edits are reverted and logged.
+ *
+ * When authorized and a role checkbox is changed:
  *   - If set to TRUE: add the volunteer to the Schedule dropdowns for that role
  *     (excluding dates where the volunteer has a blackout)
  *   - If set to FALSE: remove the volunteer from Schedule dropdowns for that role
@@ -991,6 +998,51 @@ function handleRolesEdit(e) {
 
   // Skip if: header row, name column (col 1), or email column (last data col)
   if (row < 2 || col < 2 || col >= lastDataCol) return;
+
+  // ---------- AUTHORIZATION: only the role's lead(s) or an admin may edit ----------
+  var editorEmail = (Session.getActiveUser().getEmail() || "").toLowerCase();
+  var adminEmails = getAdminEmails();   // already lowercased
+  var roleLeads = getRoleLeadsMap();    // { role: [lead emails...] }
+  var isAdmin = !!editorEmail && adminEmails.indexOf(editorEmail) !== -1;
+
+  // Check every role column touched by this edit (usually just one).
+  var editStartCol = range.getColumn();
+  var editEndCol = range.getLastColumn();
+  var unauthorizedRole = null;
+
+  for (var ec = editStartCol; ec <= editEndCol; ec++) {
+    if (ec < 2 || ec >= lastDataCol) continue; // skip name / email columns
+    var colRole = sheet.getRange(1, ec).getDisplayValue().trim();
+    if (!colRole) continue;
+    var leads = roleLeads[colRole] || [];
+    var isLead = !!editorEmail && leads.indexOf(editorEmail) !== -1;
+    if (!isAdmin && !isLead) {
+      unauthorizedRole = colRole;
+      break;
+    }
+  }
+
+  if (unauthorizedRole) {
+    // Revert the change (best effort) and stop.
+    var singleCell = (editStartCol === editEndCol) && (range.getNumRows() === 1);
+    if (e.oldValue !== undefined && singleCell) {
+      if (e.oldValue === "TRUE") {
+        range.setValue(true);
+      } else if (e.oldValue === "FALSE" || e.oldValue === "") {
+        range.setValue(false);
+      } else {
+        range.setValue(e.oldValue);
+      }
+    } else {
+      // Multi-cell edit: old values aren't available, so uncheck the touched cells.
+      range.setValue(false);
+    }
+    logAction("Blocked unauthorized edit of **" + unauthorizedRole +
+      "** on Roles by " + (editorEmail || "unknown user") +
+      " (only this role's lead or an admin may change it).");
+    return;
+  }
+  // ---------- END AUTHORIZATION ----------
 
   var newValue = e.value;
 
